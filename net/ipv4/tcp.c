@@ -2797,6 +2797,7 @@ void tcp_get_info(struct sock *sk, struct tcp_info *info)
 	info->tcpi_segs_in = tp->segs_in;
 	spin_lock_bh(&sk->sk_lock.slock);
 	info->tcpi_bytes_acked = tp->bytes_acked;
+	info->tcpi_bytes_received = tp->bytes_received;
 	spin_unlock_bh(&sk->sk_lock.slock);
 
 	if (sk->sk_socket) {
