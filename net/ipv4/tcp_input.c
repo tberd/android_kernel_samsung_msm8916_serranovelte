@@ -3268,6 +3268,7 @@ static void tcp_rcv_nxt_update(struct tcp_sock *tp, u32 seq)
 	tp->bytes_received += delta;
 	u64_stats_update_end(&tp->syncp);
 	tp->bytes_received += delta;
+	u64_stats_update_end(&tp->syncp);
 	tp->rcv_nxt = seq;
 }
 
