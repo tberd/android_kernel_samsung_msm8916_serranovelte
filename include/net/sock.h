@@ -399,6 +399,7 @@ struct sock {
 #if IS_ENABLED(CONFIG_CGROUP_NET_PRIO)
        u16                     sk_cgrp_prioidx;
 #endif
+	kuid_t			sk_uid;
 	u32			sk_classid;
 	struct cg_proto		*sk_cgrp;
 	void			(*sk_state_change)(struct sock *sk);
