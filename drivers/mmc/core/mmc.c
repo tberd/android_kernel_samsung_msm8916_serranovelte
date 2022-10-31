@@ -26,6 +26,56 @@
 #include "mmc_ops.h"
 #include "sd_ops.h"
 
+#ifdef CONFIG_GET_HARDWARE_INFO
+#include <asm/hardware_info.h>
+#include <soc/qcom/smsm.h>
+static char tmp_flash_name[100];
+#define MCP_SAMSUNG_MANIFACTURE_ID 0x15
+#define MCP_HYNIX_MANIFACTURE_ID 0x90
+#define MCP_MICRON_MANIFACTURE_ID 0x13
+#define MCP_KINGSTON_MANIFACTURE_ID 0x70
+#define MCP_TOSHIBA_MANIFACTURE_ID 0x11
+
+#define SAMSUNG_ID   1
+#define ELPIDA_ID     3
+#define HYNIX_ID     6
+#define MICRON_ID 255
+
+#define APP_INFO_NAME_LENTH 32
+#define APP_INFO_VALUE_LENTH 32
+
+#define DDR_SIZE_ORDER_MAX 35 //32Gbit , 4GB
+#define DDR_SIZE_ORDER_MIN 30 // 1Gbit,125MB
+#define DDR_SIZE_MAX (0x1<<(DDR_SIZE_ORDER_MAX - 30))
+#define DDR_SIZE_MIN (0x1<<(DDR_SIZE_ORDER_MIN - 30))
+
+/** DDR types. */
+typedef enum
+{
+	DDR_TYPE_LPDDR1, /**< Low power DDR1. */
+	DDR_TYPE_LPDDR2 = 2, /**< Low power DDR2 set to 2 for compatibility*/
+	DDR_TYPE_PCDDR2, /**< Personal computer DDR2. */
+	DDR_TYPE_PCDDR3, /**< Personal computer DDR3. */
+
+	DDR_TYPE_LPDDR3, /**< Low power DDR3. */
+
+	DDR_TYPE_RESERVED, /**< Reserved for future use. */
+	DDR_TYPE_UNUSED = 0x7FFFFFFF /**< For compatibility with deviceprogrammer(features not using DDR). */
+} DDR_TYPE;
+
+/* ddr_info.h is store the value of ddr info */
+typedef struct
+{
+	unsigned int lpddrID;                  /* DDR ID */
+	unsigned int update_flag[2];           /* sd auto update flag */
+	unsigned char sb_seme_data[16];
+	unsigned int debug;
+	unsigned int pwrkpd_reset;
+	unsigned int oba;
+	unsigned int reserved;                  /* reserved for filling */
+}smem_exten_paramater;
+#endif
+
 static const unsigned int tran_exp[] = {
 	10000,		100000,		1000000,	10000000,
 	0,		0,		0,		0
@@ -60,31 +110,14 @@ static const unsigned int tacc_mant[] = {
 	})
 
 static const struct mmc_fixup mmc_fixups[] = {
-	/*
-	 * Certain Hynix eMMC 4.41 cards might get broken when HPI feature
-	 * is used so disable the HPI feature for such buggy cards.
-	 */
-	MMC_FIXUP_EXT_CSD_REV(CID_NAME_ANY, CID_MANFID_HYNIX,
-			      0x014a, add_quirk, MMC_QUIRK_BROKEN_HPI, 5),
 
 	/* Disable HPI feature for Kingstone card */
 	MMC_FIXUP_EXT_CSD_REV("MMC16G", CID_MANFID_KINGSTON, CID_OEMID_ANY,
 			add_quirk, MMC_QUIRK_BROKEN_HPI, 5),
 
-	/*
-	 * Some Hynix cards exhibit data corruption over reboots if cache is
-	 * enabled. Disable cache for all versions until a class of cards that
-	 * show this behavior is identified.
-	 */
-	MMC_FIXUP("H8G2d", CID_MANFID_HYNIX, CID_OEMID_ANY, add_quirk_mmc,
-		  MMC_QUIRK_CACHE_DISABLE),
-	MMC_FIXUP(CID_NAME_ANY, CID_MANFID_NUMONYX_MICRON, CID_OEMID_ANY,
-		add_quirk_mmc, MMC_QUIRK_CACHE_DISABLE),
 	MMC_FIXUP("MMC16G", CID_MANFID_KINGSTON, CID_OEMID_ANY, add_quirk_mmc,
 		  MMC_QUIRK_CACHE_DISABLE),
-        /* Disable HPI feature for micron card */
-        MMC_FIXUP(CID_NAME_ANY, CID_MANFID_NUMONYX_MICRON, CID_OEMID_ANY,
-                add_quirk_mmc, MMC_QUIRK_BROKEN_HPI),
+
 	END_FIXUP
 };
 
@@ -301,37 +334,6 @@ static void mmc_select_card_type(struct mmc_card *card)
 	card->ext_csd.card_type = card_type;
 }
 
-/* eMMC 5.0 or later only */
-/*
- * mmc_merge_ext_csd - merge some ext_csd field to a variable.
- * @ext_csd : pointer of ext_csd.(1 Byte/field)
- * @continuous : if you want to merge continuous field, set true.
- * @count : a number of ext_csd field to merge(=< 8)
- * @args : list of ext_csd index or first index.
- */
-static unsigned long long mmc_merge_ext_csd(u8 *ext_csd, bool continuous, int count, ...)
-{
-	unsigned long long merge_ext_csd = 0;
-	va_list args;
-	int i = 0;
-	int index;
-
-	va_start(args, count);
-
-	index = va_arg(args, int);
-	for (i = 0; i < count; i++) {
-		if (continuous) {
-			merge_ext_csd = merge_ext_csd << 8 | ext_csd[index + count - 1 - i];
-		} else {
-			merge_ext_csd = merge_ext_csd << 8 | ext_csd[index];
-			index = va_arg(args, int);
-		}
-	}
-	va_end(args);
-
-	return merge_ext_csd;
-}
-
 /* Minimum partition switch timeout in milliseconds */
 #define MMC_MIN_PART_SWITCH_TIME	300
 
@@ -451,17 +453,13 @@ static int mmc_read_ext_csd(struct mmc_card *card, u8 *ext_csd)
 		}
 	}
 
+	card->ext_csd.raw_strobe_support = ext_csd[EXT_CSD_STROBE_SUPPORT];
 	/*
 	 * The EXT_CSD format is meant to be forward compatible. As long
 	 * as CSD_STRUCTURE does not change, all values for EXT_CSD_REV
 	 * are authorized, see JEDEC JESD84-B50 section B.8.
 	 */
 	card->ext_csd.rev = ext_csd[EXT_CSD_REV];
-
-        /* Support beyond EXT_CSD revision device of JESD84-B50 */
-        if (card->ext_csd.rev > 7)
-                pr_err("%s: EXT_CSD revision is over than 7 (%d)\n",
-                        mmc_hostname(card->host), card->ext_csd.rev);
 
 	/* fixup device after ext_csd revision field is updated */
 	mmc_fixup_device(card, mmc_fixups);
@@ -572,12 +570,9 @@ static int mmc_read_ext_csd(struct mmc_card *card, u8 *ext_csd)
 	}
 
 	if (card->ext_csd.rev >= 5) {
-		/* enable packed configuration for Toshiba eMMC */
-		if (card->cid.manfid == 0x11) {
-			pr_info("Enabling Packed WR for the Toshiba eMMC\n");
-			card->host->caps2 |= MMC_CAP2_PACKED_WR;
-			card->host->caps2 |= MMC_CAP2_PACKED_WR_CONTROL;
-		}
+		/* Adjust production date as per JEDEC JESD84-B451 */
+		if (card->cid.year < 2010)
+			card->cid.year += 16;
 
 		/* check whether the eMMC card supports HPI */
 		if ((ext_csd[EXT_CSD_HPI_FEATURES] & 0x1) &&
@@ -627,7 +622,7 @@ static int mmc_read_ext_csd(struct mmc_card *card, u8 *ext_csd)
 		card->ext_csd.rel_param = ext_csd[EXT_CSD_WR_REL_PARAM];
 		card->ext_csd.rst_n_function = ext_csd[EXT_CSD_RST_N_FUNCTION];
 
- 		/*
+		/*
 		 * Some eMMC vendors violate eMMC 5.0 spec and set
 		 * REL_WR_SEC_C register to 0x10 to indicate the
 		 * ability of RPMB throughput improvement thus lead
@@ -636,7 +631,8 @@ static int mmc_read_ext_csd(struct mmc_card *card, u8 *ext_csd)
 		 * if it is not set then change value of REL_WR_SEC_C
 		 * to 0x1 directly ignoring value of EXT_CSD[222].
 		 */
-		if (!(card->ext_csd.rel_param & EXT_CSD_WR_REL_PARAM_EN_RPMB))
+		if (!(card->ext_csd.rel_param &
+					EXT_CSD_WR_REL_PARAM_EN_RPMB_REL_WR))
 			card->ext_csd.rel_sectors = 0x1;
 
 		/*
@@ -694,19 +690,29 @@ static int mmc_read_ext_csd(struct mmc_card *card, u8 *ext_csd)
 		card->ext_csd.data_sector_size = 512;
 	}
 
-	/* eMMC v5.0 or later */
 	if (card->ext_csd.rev >= 7) {
-		card->ext_csd.smart_info = mmc_merge_ext_csd(ext_csd, false, 8,
-				EXT_CSD_DEVICE_LIFE_TIME_EST_TYPE_B,
-				EXT_CSD_DEVICE_LIFE_TIME_EST_TYPE_A,
-				EXT_CSD_PRE_EOL_INFO,
-				EXT_CSD_OPTIMAL_TRIM_UNIT_SIZE,
-				EXT_CSD_DEVICE_VERSION + 1,
-				EXT_CSD_DEVICE_VERSION,
-				EXT_CSD_HC_ERASE_GRP_SIZE,
-				EXT_CSD_HC_WP_GRP_SIZE);
-		card->ext_csd.fwdate = mmc_merge_ext_csd(ext_csd, true, 8,
-				EXT_CSD_FIRMWARE_VERSION);
+		card->ext_csd.cmdq_support = ext_csd[EXT_CSD_CMDQ_SUPPORT];
+		card->ext_csd.fw_version = ext_csd[EXT_CSD_FW_VERSION];
+		pr_info("%s: eMMC FW version: 0x%02x\n",
+			mmc_hostname(card->host),
+			card->ext_csd.fw_version);
+		if (card->ext_csd.cmdq_support) {
+			/*
+			 * Queue Depth = N + 1,
+			 * see JEDEC JESD84-B51 section 7.4.19
+			 */
+			card->ext_csd.cmdq_depth =
+				ext_csd[EXT_CSD_CMDQ_DEPTH] + 1;
+			pr_info("%s: CMDQ supported: depth: %d\n",
+				mmc_hostname(card->host),
+				card->ext_csd.cmdq_depth);
+		}
+		card->ext_csd.enhanced_rpmb_supported =
+			(card->ext_csd.rel_param &
+			 EXT_CSD_WR_REL_PARAM_EN_RPMB_REL_WR);
+	} else {
+		card->ext_csd.cmdq_support = 0;
+		card->ext_csd.cmdq_depth = 0;
 	}
 
 	/* eMMC v5 or later */
@@ -807,26 +813,9 @@ MMC_DEV_ATTR(enhanced_area_offset, "%llu\n",
 		card->ext_csd.enhanced_area_offset);
 MMC_DEV_ATTR(enhanced_area_size, "%u\n", card->ext_csd.enhanced_area_size);
 MMC_DEV_ATTR(raw_rpmb_size_mult, "%#x\n", card->ext_csd.raw_rpmb_size_mult);
+MMC_DEV_ATTR(enhanced_rpmb_supported, "%#x\n",
+		card->ext_csd.enhanced_rpmb_supported);
 MMC_DEV_ATTR(rel_sectors, "%#x\n", card->ext_csd.rel_sectors);
-MMC_DEV_ATTR(smart, "0x%016llx\n", card->ext_csd.smart_info);
-MMC_DEV_ATTR(fwdate, "0x%016llx\n", card->ext_csd.fwdate);
-MMC_DEV_ATTR(hpi_support, "%d\n", card->ext_csd.hpi);
-MMC_DEV_ATTR(hpi_enable, "%d\n", card->ext_csd.hpi_en);
-MMC_DEV_ATTR(hpi_command, "%d\n", card->ext_csd.hpi_cmd);
-MMC_DEV_ATTR(bkops_support, "%d\n", card->ext_csd.bkops);
-MMC_DEV_ATTR(bkops_enable, "%d\n", card->ext_csd.bkops_en);
-MMC_DEV_ATTR(caps, "0x%08x\n", (unsigned int)(card->host->caps));
-MMC_DEV_ATTR(caps2, "0x%08x\n", card->host->caps2);
-MMC_DEV_ATTR(erase_type, "MMC_CAP_ERASE %s, type %s, SECURE %s, Sanitize %s\n",
-		card->host->caps & MMC_CAP_ERASE ? "enabled" : "disabled",
-		mmc_can_discard(card) ? "DISCARD" :
-		(mmc_can_trim(card) ? "TRIM" : "NORMAL"),
-		(!(card->quirks & MMC_QUIRK_SEC_ERASE_TRIM_BROKEN) && 
-		 mmc_can_secure_erase_trim(card)) ? "supportable" : "disabled",
-		mmc_can_sanitize(card) ? "enabled" : "disabled");
-MMC_DEV_ATTR(packed_cmd, "packed_cmd %s / %s\n",
-		card->host->caps2 & MMC_CAP2_PACKED_WR ? "WR enabled" : "WR disabled",
-		card->host->caps2 & MMC_CAP2_PACKED_RD ? "RD enabled" : "RD disabled");
 
 static ssize_t mmc_fwrev_show(struct device *dev,
 			      struct device_attribute *attr,
@@ -863,18 +852,8 @@ static struct attribute *mmc_std_attrs[] = {
 	&dev_attr_enhanced_area_offset.attr,
 	&dev_attr_enhanced_area_size.attr,
 	&dev_attr_raw_rpmb_size_mult.attr,
+	&dev_attr_enhanced_rpmb_supported.attr,
 	&dev_attr_rel_sectors.attr,
-	&dev_attr_smart.attr,
-	&dev_attr_fwdate.attr,
-	&dev_attr_hpi_support.attr,
-	&dev_attr_hpi_enable.attr,
-	&dev_attr_hpi_command.attr,
-	&dev_attr_bkops_support.attr,
-	&dev_attr_bkops_enable.attr,
-	&dev_attr_caps.attr,
-	&dev_attr_caps2.attr,
-	&dev_attr_erase_type.attr,
-	&dev_attr_packed_cmd.attr,
 	NULL,
 };
 
@@ -1253,6 +1232,98 @@ out:
 	return err;
 }
 
+static int mmc_select_hs400_strobe(struct mmc_card *card, u8 *ext_csd)
+{
+	int err = 0, ret = 0;
+	struct mmc_host *host = card->host;
+
+	if (!(host->caps2 & MMC_CAP2_HS400) || !host->ops->enhanced_strobe ||
+		!(card->ext_csd.card_type & EXT_CSD_CARD_TYPE_HS400) ||
+		!mmc_card_strobe(card)) {
+		err = -EOPNOTSUPP;
+		goto err;
+	}
+
+	if ((card->ext_csd.card_type & EXT_CSD_CARD_TYPE_HS400_1_2V)
+	    && (host->caps2 & MMC_CAP2_HS400_1_2V))
+		if (__mmc_set_signal_voltage(host, MMC_SIGNAL_VOLTAGE_120))
+				err = __mmc_set_signal_voltage(host,
+						MMC_SIGNAL_VOLTAGE_180);
+	/* If fails try again during next card power cycle */
+	if (err) {
+		pr_err("%s: err in __mmc_set_signal_voltage failed\n",
+			mmc_hostname(host));
+		goto err;
+	}
+
+	/*
+	 * For HS400 enhanced strobe mode following sequence is being followed:
+	 * - switch to HS mode.
+	 * - select DDR bus width along with enhanced strobe mode enabled.
+	 * - switch to HS400 mode and set clock to max.
+	 * - call for host specific ops to enable enhanced strobe at host side.
+	 */
+	err = mmc_select_hs(card, ext_csd);
+	if (err) {
+		pr_warn("%s: switch to high-speed failed, err:%d\n",
+			mmc_hostname(host), err);
+		goto err;
+	}
+	mmc_card_clr_highspeed(card);
+
+	err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
+			 EXT_CSD_BUS_WIDTH,
+			 0x86,
+			 card->ext_csd.generic_cmd6_time);
+	if (err) {
+		pr_warn("%s: switch to DDR bus width with enhanced strobe for hs400 failed, err:%d\n",
+			mmc_hostname(host), err);
+		goto err;
+	}
+
+	err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
+			   EXT_CSD_HS_TIMING,
+			   0x3,
+			   card->ext_csd.generic_cmd6_time);
+	if (err) {
+		pr_warn("%s: switch to hs400 failed, err:%d\n",
+			 mmc_hostname(host), err);
+		goto err;
+	}
+
+	mmc_set_timing(host, MMC_TIMING_MMC_HS400);
+	mmc_set_clock(host, MMC_HS400_MAX_DTR);
+	mmc_card_set_hs400(card);
+
+	mmc_host_clk_hold(host);
+	err = host->ops->enhanced_strobe(host);
+	mmc_host_clk_release(host);
+
+	/*
+	 * Fall back to HS mode if hs400 enhanced
+	 * strobe is unsuccessful.
+	 * Lower the clock and adjust the timing
+	 * to be able to switch to HighSpeed mode
+	 */
+	if (err) {
+		pr_debug("%s: strobe execution failed %d\n",
+				mmc_hostname(host), err);
+		mmc_card_clr_hs400(card);
+
+		mmc_set_timing(host, MMC_TIMING_LEGACY);
+		mmc_set_clock(host, MMC_HIGH_26_MAX_DTR);
+
+		ret = mmc_select_hs(card, ext_csd);
+		if (ret)
+			pr_warn("%s: select highspeed mode failed %d\n",
+					__func__, ret);
+		goto err;
+	}
+	mmc_card_set_hs400_strobe(card);
+err:
+	return err;
+}
+
 static int mmc_select_hs400(struct mmc_card *card, u8 *ext_csd)
 {
 	int err = 0;
@@ -1352,6 +1423,7 @@ out:
 int mmc_set_clock_bus_speed(struct mmc_card *card, unsigned long freq)
 {
 	int err;
+	struct mmc_host *host = card->host;
 
 	if (freq < MMC_HS400_MAX_DTR) {
 		/*
@@ -1361,9 +1433,21 @@ int mmc_set_clock_bus_speed(struct mmc_card *card, unsigned long freq)
 		mmc_set_timing(card->host, MMC_TIMING_LEGACY);
 		mmc_set_clock(card->host, MMC_HIGH_26_MAX_DTR);
 
-		err = mmc_select_hs(card, card->cached_ext_csd);
+		if (host->clk_scaling.lower_bus_speed_mode &
+				MMC_SCALING_LOWER_DDR52_MODE)
+			err = mmc_select_hsddr(card, card->cached_ext_csd);
+		else
+			err = mmc_select_hs(card, card->cached_ext_csd);
 	} else {
-		err = mmc_select_hs400(card, card->cached_ext_csd);
+		if (mmc_card_ddr_mode(card)) {
+			mmc_set_timing(card->host, MMC_TIMING_LEGACY);
+			mmc_set_clock(card->host, MMC_HIGH_26_MAX_DTR);
+		}
+		if (mmc_card_hs400_strobe(card))
+			err = mmc_select_hs400_strobe(card,
+					card->cached_ext_csd);
+		else
+			err = mmc_select_hs400(card, card->cached_ext_csd);
 	}
 
 	return err;
@@ -1448,10 +1532,7 @@ static int mmc_reboot_notify(struct notifier_block *notify_block,
 	struct mmc_card *card = container_of(
 			notify_block, struct mmc_card, reboot_notify);
 
-	if (event != SYS_RESTART)
-		card->issue_long_pon = true;
-	else
-		card->issue_long_pon = false;
+	card->pon_type = (event != SYS_RESTART) ? MMC_LONG_PON : MMC_SHRT_PON;
 
 	return NOTIFY_OK;
 }
@@ -1465,7 +1546,8 @@ static int mmc_select_bus_speed(struct mmc_card *card, u8 *ext_csd)
 	int err = 0;
 
 	BUG_ON(!card);
-
+	if (!mmc_select_hs400_strobe(card, ext_csd))
+		goto out;
 	if (!mmc_select_hs400(card, ext_csd))
 		goto out;
 	if (!mmc_select_hs200(card, ext_csd))
@@ -1485,6 +1567,145 @@ out:
 	return err;
 }
 
+static int mmc_select_cmdq(struct mmc_card *card)
+{
+	struct mmc_host *host = card->host;
+	int ret = 0;
+
+	if (!host->cmdq_ops) {
+		pr_err("%s: host controller doesn't support CMDQ\n",
+		       mmc_hostname(host));
+		return 0;
+	}
+
+	ret = mmc_set_blocklen(card, MMC_CARD_CMDQ_BLK_SIZE);
+	if (ret)
+		goto out;
+
+	ret = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_CMDQ, 1,
+			 card->ext_csd.generic_cmd6_time);
+	if (ret)
+		goto out;
+
+	mmc_card_set_cmdq(card);
+	mmc_host_clk_hold(card->host);
+	ret = host->cmdq_ops->enable(card->host);
+	if (ret) {
+		pr_err("%s: failed (%d) enabling CMDQ on host\n",
+			mmc_hostname(host), ret);
+		mmc_card_clr_cmdq(card);
+		ret = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_CMDQ, 0,
+				 card->ext_csd.generic_cmd6_time);
+		if (ret) {
+			mmc_host_clk_release(card->host);
+			goto out;
+		}
+	}
+	mmc_host_clk_release(card->host);
+	pr_info("%s: CMDQ enabled on card\n", mmc_hostname(host));
+out:
+	return ret;
+}
+#if defined(CONFIG_GET_HARDWARE_INFO)
+void export_ddr_info(unsigned int ddr_vendor_id,unsigned int ddr_size, unsigned int ddr_type, char *ddr_info_all)
+{
+	char * ddr_info = NULL;
+	char *SAMSUNG_DDR = "SAMSUNG";
+	char *ELPIDA_DDR = "ELPIDA";
+	char *HYNIX_DDR  = "HYNIX";
+	char *MICRON_DDR = "MICRON";
+	char ddr_size_info[8];
+	char *ddr_type_info;
+
+	switch (ddr_vendor_id)
+	{
+		case SAMSUNG_ID:
+			ddr_info = SAMSUNG_DDR;
+			break;
+		case ELPIDA_ID:
+			ddr_info = ELPIDA_DDR;
+			break;
+		case HYNIX_ID:
+			ddr_info = HYNIX_DDR;
+			break;
+		case MICRON_ID:
+			ddr_info = MICRON_DDR;
+			break;
+		default:
+			ddr_info = "UNKNOWN";
+			break;
+	}
+	/* workaround for 6gbit devices of SAMSUNG as they do not calculate correctly with normal
+	 * calculation based on row\col\bank size and can not compatile the "0x1<<(ddr_size1-30)"*/
+
+	if( ddr_size >= DDR_SIZE_MIN && ddr_size <=DDR_SIZE_MAX ) { //should be less than 4G
+		snprintf( ddr_size_info, 8, "%dGbit", ddr_size );
+	} else {
+		snprintf( ddr_size_info , 8 , "UNKNOWN" );
+	}
+
+	switch(ddr_type)
+	{
+		case DDR_TYPE_LPDDR1:
+			ddr_type_info = "LPDDR1";
+			break;
+		case DDR_TYPE_LPDDR2:
+			ddr_type_info = "LPDDR2";
+			break;
+		case DDR_TYPE_LPDDR3:
+			ddr_type_info = "LPDDR3";
+			break;
+		default:
+			ddr_type_info = "UNKNOWN";
+			break;
+	}
+
+	snprintf(ddr_info_all,APP_INFO_VALUE_LENTH-1, "%s %s %s", ddr_info,ddr_size_info,ddr_type_info );
+
+	/* Print the DDR Name in the kmsg log */
+	pr_info("DDR VENDOR is : %s", ddr_info_all);
+
+	return;
+}
+
+void app_info_print_smem(char *ddr_info_all)
+{
+	unsigned int ddr_vendor_id = 0;
+	/* read share memory and get DDR ID */
+	smem_exten_paramater *smem = NULL;
+	unsigned int ddr_size0,ddr_size1;
+	unsigned int ddr_size=0;
+	unsigned int ddr_type;
+
+	smem = smem_alloc(SMEM_ID_VENDOR1, sizeof(smem_exten_paramater),
+							0, SMEM_ANY_HOST_FLAG);
+	if(NULL == smem)
+	{
+		pr_err("%s: SMEM Error, READING DDR VENDOR NAME", __func__);
+		return;
+	}
+
+	ddr_vendor_id = smem->lpddrID;
+	ddr_vendor_id &= 0xff;
+	ddr_size1 = ( smem->lpddrID >> 8 ) & 0xFF;
+	ddr_size0 = ( smem->lpddrID >> 16 ) & 0xFF;
+
+	if(ddr_size0<= DDR_SIZE_ORDER_MAX && ddr_size0>= DDR_SIZE_ORDER_MIN )
+		ddr_size = 0x1<<(ddr_size0-30);
+
+	if(ddr_size1<= DDR_SIZE_ORDER_MAX && ddr_size0>= DDR_SIZE_ORDER_MIN )
+		ddr_size += 0x1<<(ddr_size1-30);
+
+	ddr_type = ( smem->lpddrID >> 24 ) & 0xFF;
+
+	pr_info("%s: ddr_info %x,%d,%d,%d", __func__, smem->lpddrID,ddr_size1,ddr_size0, ddr_size );
+
+	export_ddr_info(ddr_vendor_id, ddr_size, ddr_type, ddr_info_all );
+
+	return;
+}
+#endif
+
 /*
  * Handle the detection and initialisation of a card.
  *
@@ -1500,6 +1721,10 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	u32 rocr;
 	u8 *ext_csd = NULL;
 
+#if defined(CONFIG_GET_HARDWARE_INFO)
+	char ddr_info_all[APP_INFO_VALUE_LENTH];
+#endif
+
 	BUG_ON(!host);
 	WARN_ON(!host->claimed);
 
@@ -1514,6 +1739,7 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	 * respond.
 	 * mmc_go_idle is needed for eMMC that are asleep
 	 */
+reinit:
 	mmc_go_idle(host);
 
 	/* The extra bit indicates that we support high capacity */
@@ -1647,6 +1873,27 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 			goto free_card;
 		}
 
+#if defined(CONFIG_GET_HARDWARE_INFO)
+		if(host->index==0) {
+			app_info_print_smem(ddr_info_all);
+			pr_info("%s:manifacture id is 0x%x\n",mmc_hostname(card->host),card->cid.manfid);
+			if(MCP_HYNIX_MANIFACTURE_ID==card->cid.manfid) {
+				snprintf(tmp_flash_name, 100, "EMMC: HYNIX %uMB DDR: %s", card->ext_csd.sectors / 2048, ddr_info_all);
+			} else if(MCP_SAMSUNG_MANIFACTURE_ID==card->cid.manfid) {
+				snprintf(tmp_flash_name, 100, "EMMC: SAMSUNG %uMB DDR: %s", card->ext_csd.sectors / 2048, ddr_info_all);
+			} else if(MCP_MICRON_MANIFACTURE_ID==card->cid.manfid) {
+				snprintf(tmp_flash_name, 100, "EMMC: MICRON %uMB DDR: %s", card->ext_csd.sectors / 2048, ddr_info_all);
+			} else if(MCP_KINGSTON_MANIFACTURE_ID==card->cid.manfid) {
+				snprintf(tmp_flash_name, 100, "EMMC: KINGSTON %uMB DDR: %s", card->ext_csd.sectors / 2048, ddr_info_all);
+			} else if(MCP_TOSHIBA_MANIFACTURE_ID==card->cid.manfid) {
+				snprintf(tmp_flash_name, 100, "EMMC: TOSHIBA %uMB DDR: %s", card->ext_csd.sectors / 2048, ddr_info_all);
+			} else {
+				snprintf(tmp_flash_name, 100,"EMMC: %s %u MB DDR: %s" ,card->cid.prod_name, card->ext_csd.sectors / 2048, ddr_info_all);
+			}
+			register_hardware_info(EMCP, tmp_flash_name);
+		}
+#endif
+
 		/* If doing byte addressing, check if required to do sector
 		 * addressing.  Handle the case of <2GB cards needing sector
 		 * addressing.  See section 8.1 JEDEC Standard JED84-A441;
@@ -1716,11 +1963,9 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	}
 
 	/*
-	 * If the host supports the power_off_notify capability then
-	 * set the notification byte in the ext_csd register of device
+	 * Enable power_off_notification byte in the ext_csd register
 	 */
-	if ((host->caps2 & MMC_CAP2_POWEROFF_NOTIFY) &&
-	    (card->ext_csd.rev >= 6)) {
+	if (card->ext_csd.rev >= 6) {
 		err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
 				 EXT_CSD_POWER_OFF_NOTIFICATION,
 				 EXT_CSD_POWER_ON,
@@ -1864,17 +2109,40 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		}
 	}
 
-	/* if it is from resume. check bkops mode */
-	if (oldcard) {
-		if (oldcard->bkops_enable & 0xFE) {
-			/*
-			 * if bkops mode is enable before getting suspend.
-			 * turn on the bkops mode
-			 */
-			mmc_bkops_enable(oldcard->host, oldcard->bkops_enable);
-		}
+	/*
+	 * Start auto bkops, if supported.
+	 *
+	 * Note: This leaves the possibility of having both manual and
+	 * auto bkops running in parallel. The runtime implementation
+	 * will allow this, but ignore bkops exceptions on the premises
+	 * that auto bkops will eventually kick in and the device will
+	 * handle bkops without START_BKOPS from the host.
+	 */
+	if (mmc_card_support_auto_bkops(card)) {
+		/*
+		 * Ignore the return value of setting auto bkops.
+		 * If it failed, will run in backward compatible mode.
+		 */
+		err = mmc_set_auto_bkops(card, true);
+		if (err)
+			pr_err("%s: %s: Failed to enable auto-bkops: err: %d\n",
+			       mmc_hostname(card->host), __func__, err);
+		else
+			printk_once("%s: %s: Enabled auto-bkops on device\n",
+				    mmc_hostname(card->host), __func__);
 	}
 
+	if (card->ext_csd.cmdq_support && (card->host->caps2 &
+					   MMC_CAP2_CMD_QUEUE)) {
+		err = mmc_select_cmdq(card);
+		if (err) {
+			pr_err("%s: selecting CMDQ mode: failed: %d\n",
+					   mmc_hostname(card->host), err);
+			card->ext_csd.cmdq_support = 0;
+			oldcard = card;
+			goto reinit;
+		}
+	}
 
 	return 0;
 
@@ -1916,19 +2184,24 @@ static int mmc_poweroff_notify(struct mmc_card *card, unsigned int notify_type)
 	return err;
 }
 
-int mmc_send_long_pon(struct mmc_card *card)
+int mmc_send_pon(struct mmc_card *card)
 {
 	int err = 0;
 	struct mmc_host *host = card->host;
 
+	if (!mmc_can_poweroff_notify(card))
+		goto out;
+
 	mmc_claim_host(host);
-	if (card->issue_long_pon && mmc_can_poweroff_notify(card)) {
+	if (card->pon_type & MMC_LONG_PON)
 		err = mmc_poweroff_notify(host->card, EXT_CSD_POWER_OFF_LONG);
-		if (err)
-			pr_warning("%s: error %d sending Long PON",
-					mmc_hostname(host), err);
-	}
+	else if (card->pon_type & MMC_SHRT_PON)
+		err = mmc_poweroff_notify(host->card, EXT_CSD_POWER_OFF_SHORT);
+	if (err)
+		pr_warn("%s: error %d sending PON type %u",
+			mmc_hostname(host), err, card->pon_type);
 	mmc_release_host(host);
+out:
 	return err;
 }
 
@@ -1995,12 +2268,11 @@ static void mmc_detect(struct mmc_host *host)
 	}
 }
 
-/*
- * Suspend callback from host.
- */
-static int mmc_suspend(struct mmc_host *host)
+static int _mmc_suspend(struct mmc_host *host, bool is_suspend)
 {
 	int err = 0;
+	unsigned int notify_type = is_suspend ? EXT_CSD_POWER_OFF_SHORT :
+					EXT_CSD_POWER_OFF_LONG;
 
 	BUG_ON(!host);
 	BUG_ON(!host->card);
@@ -2012,14 +2284,16 @@ static int mmc_suspend(struct mmc_host *host)
 	 * Disable clock scaling before suspend and enable it after resume so
 	 * as to avoid clock scaling decisions kicking in during this window.
 	 */
-	if (mmc_can_scale_clk(host))
-		mmc_disable_clk_scaling(host);
+	mmc_disable_clk_scaling(host);
 
-	err = mmc_cache_ctrl(host, 0);
+	err = mmc_flush_cache(host->card);
 	if (err)
 		goto out;
 
-	if (mmc_card_can_sleep(host))
+	if (mmc_can_poweroff_notify(host->card) &&
+		((host->caps2 & MMC_CAP2_FULL_PWR_CYCLE) || !is_suspend))
+		err = mmc_poweroff_notify(host->card, notify_type);
+	else if (mmc_card_can_sleep(host))
 		err = mmc_card_sleep(host);
 	else if (!mmc_host_is_spi(host))
 		err = mmc_deselect_cards(host);
@@ -2028,6 +2302,14 @@ static int mmc_suspend(struct mmc_host *host)
 out:
 	mmc_release_host(host);
 	return err;
+}
+
+/*
+ * Suspend callback from host.
+ */
+static int mmc_suspend(struct mmc_host *host)
+{
+	return _mmc_suspend(host, true);
 }
 
 /*
@@ -2073,18 +2355,18 @@ static int mmc_resume(struct mmc_host *host)
 	return err;
 }
 
+/*
+ * mmc_power_restore: Must be called with claim_host
+ * acquired by the caller.
+ */
 static int mmc_power_restore(struct mmc_host *host)
 {
 	int ret;
 
 	/* Disable clk scaling to avoid switching frequencies intermittently */
 	mmc_disable_clk_scaling(host);
-
 	host->card->state &= ~(MMC_STATE_HIGHSPEED | MMC_STATE_HIGHSPEED_200);
-	mmc_claim_host(host);
 	ret = mmc_init_card(host, host->ocr, host->card);
-	mmc_release_host(host);
-
 	if (mmc_can_scale_clk(host))
 		mmc_init_clk_scaling(host);
 
