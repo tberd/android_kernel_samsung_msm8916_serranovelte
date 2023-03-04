@@ -60,6 +60,10 @@
 #include <linux/poll.h>
 #include <linux/flex_array.h> /* used in cgroup_attach_task */
 #include <linux/kthread.h>
+#ifdef CONFIG_ANDROID_TASK_TUNING
+#include <linux/sched/sysctl.h>
+#include <linux/ioprio.h>
+#endif
 
 #include <linux/atomic.h>
 
@@ -84,7 +88,7 @@
  */
 #ifdef CONFIG_PROVE_RCU
 DEFINE_MUTEX(cgroup_mutex);
-EXPORT_SYMBOL_GPL(cgroup_mutex);	/* only for task_subsys_state_check() */
+EXPORT_SYMBOL_GPL(cgroup_mutex);	/* only for lockdep */
 #else
 static DEFINE_MUTEX(cgroup_mutex);
 #endif
@@ -191,6 +195,20 @@ struct cgroup_event {
 	wait_queue_t wait;
 	struct work_struct remove;
 };
+
+#ifdef CONFIG_ANDROID_TASK_TUNING
+#define CG_NONE_APP 0
+#define CG_TOP_APP 1
+#define CG_FG_APP 2
+#define CG_BG_APP 3
+#define CG_REST_APP 4
+unsigned int sysctl_tune_android_tasks = 1;
+#endif
+
+#ifdef CONFIG_ANDROID_DETECT_TOP_APP
+struct task_struct *top_app;
+unsigned int zygote_pid;
+#endif
 
 /* The list of hierarchy roots */
 
@@ -795,7 +813,6 @@ static struct cgroup *task_cgroup_from_root(struct task_struct *task,
  */
 
 static int cgroup_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode);
-static struct dentry *cgroup_lookup(struct inode *, struct dentry *, unsigned int);
 static int cgroup_rmdir(struct inode *unused_dir, struct dentry *dentry);
 static int cgroup_populate_dir(struct cgroup *cgrp, bool base_files,
 			       unsigned long subsys_mask);
@@ -1985,6 +2002,71 @@ static void cgroup_task_migrate(struct cgroup *old_cgrp,
 	put_css_set(old_cset);
 }
 
+#ifdef CONFIG_ANDROID_TASK_TUNING
+unsigned int get_app_state(struct cgroup *cgrp)
+{
+	if (!memcmp(cgrp->name->name, "restricted", 10))
+		return CG_REST_APP;
+	if (!memcmp(cgrp->name->name, "background", 10))
+		return CG_BG_APP;
+	if (!memcmp(cgrp->name->name, "foreground", 10))
+		return CG_FG_APP;
+	if (!memcmp(cgrp->name->name, "top-app", 7))
+		return CG_TOP_APP;
+
+	return CG_NONE_APP;
+}
+
+void butter_task_tune(struct cgroup *cgrp, struct task_struct *tsk)
+{
+	struct sched_param param;
+
+	int app_state;
+	int mode;
+	int policy;
+	int ioclass;
+	int ioprio;
+
+	app_state = get_app_state(cgrp);
+	param.sched_priority = 0;
+	mode = sysctl_tune_android_tasks;
+	policy = SCHED_NORMAL;
+	ioclass = IOPRIO_CLASS_NONE;
+
+	if (!mode)
+		return;
+
+	switch(app_state)
+	{
+		case CG_FG_APP:
+			ioprio = 4;
+		case CG_TOP_APP:
+			if (mode > 1)
+			{
+				policy = SCHED_RR|SCHED_RESET_ON_FORK;
+				param.sched_priority = 1;
+			}
+			ioclass = IOPRIO_CLASS_RT;
+			if (mode > 2)
+			{
+				param.sched_priority = 2;
+				ioprio = 5;
+			}
+			break;
+		case CG_BG_APP:
+			policy = SCHED_IDLE;
+			ioclass = IOPRIO_CLASS_IDLE;
+			break;
+		case CG_NONE_APP:
+		case CG_REST_APP:
+			return;
+	}
+
+	set_task_ioprio(tsk, IOPRIO_PRIO_VALUE(ioclass, ioprio));
+	sched_setscheduler_nocheck(tsk, policy, &param);
+}
+#endif
+
 /**
  * cgroup_attach_task - attach a task or a whole threadgroup to a cgroup
  * @cgrp: the cgroup to attach to
@@ -2118,6 +2200,39 @@ next:
 	 * step 5: success! and cleanup
 	 */
 	retval = 0;
+
+#ifdef CONFIG_ANDROID_DETECT_TOP_APP
+	if(!memcmp(tsk->comm, "ndroid.systemui", sizeof("ndroid.systemui")))
+		zygote_pid = tsk->real_parent->pid;
+
+	if (!memcmp(cgrp->name->name, "top-app", sizeof("top-app")))
+	{
+		if (tsk->real_parent->pid == zygote_pid && (strstr(tsk->comm, "."))
+			&& memcmp(tsk->comm, "android.bg", sizeof("android.bg"))
+			&& memcmp(tsk->comm, "ndroid.systemui", sizeof("ndroid.systemui")))
+		{
+			top_app = tsk;
+			printk(KERN_INFO "Current top app: %u [%s]\n", tsk->pid, tsk->comm);
+		}
+	}
+#endif
+
+#ifdef CONFIG_ANDROID_KILL_BUGGY_CAMERA
+	if (!memcmp(cgrp->name->name, "background", sizeof("background")) &&
+		(!memcmp(tsk->comm, "apps.cameralite", sizeof("apps.cameralite")) ||
+		!memcmp(tsk->comm, ".lineageos.snap", sizeof(".lineageos.snap"))))
+	{
+		printk(KERN_INFO "Killing buggy camera app in background: %u [%s]\n", tsk->pid, tsk->comm);
+		do_send_sig_info(SIGKILL, SEND_SIG_FORCED, tsk, true);
+	}
+#endif
+
+#ifdef CONFIG_ANDROID_TASK_TUNING
+	if (tsk->cred->uid.val > 10000 ||
+		!memcmp(tsk->comm, "ndroid.settings", sizeof("ndroid.settings")))
+		butter_task_tune(cgrp, tsk);
+#endif
+
 out_put_css_set_refs:
 	if (retval) {
 		for (i = 0; i < group_size; i++) {
@@ -2149,6 +2264,7 @@ out_free_group_list:
 static int attach_task_by_pid(struct cgroup *cgrp, u64 pid, bool threadgroup)
 {
 	struct task_struct *tsk;
+
 	const struct cred *cred = current_cred(), *tcred;
 	int ret;
 
@@ -2171,7 +2287,8 @@ retry_find_task:
 		tcred = __task_cred(tsk);
 		if (!uid_eq(cred->euid, GLOBAL_ROOT_UID) &&
 		    !uid_eq(cred->euid, tcred->uid) &&
-		    !uid_eq(cred->euid, tcred->suid)) {
+		    !uid_eq(cred->euid, tcred->suid) &&
+		    !ns_capable(tcred->user_ns, CAP_SYS_NICE)) {
 			rcu_read_unlock();
 			ret = -EACCES;
 			goto out_unlock_cgroup;
@@ -2213,7 +2330,6 @@ retry_find_task:
 	}
 
 	ret = cgroup_attach_task(cgrp, tsk, threadgroup);
-
 	threadgroup_unlock(tsk);
 
 	put_task_struct(tsk);
@@ -2531,6 +2647,13 @@ static int cgroup_rename(struct inode *old_dir, struct dentry *old_dentry,
 
 	cgrp = __d_cgrp(old_dentry);
 
+	/*
+	 * This isn't a proper migration and its usefulness is very
+	 * limited.  Disallow if sane_behavior.
+	 */
+	if (cgroup_sane_behavior(cgrp))
+		return -EPERM;
+
 	name = cgroup_alloc_name(new_dentry);
 	if (!name)
 		return -ENOMEM;
@@ -2622,7 +2745,7 @@ static const struct inode_operations cgroup_file_inode_operations = {
 };
 
 static const struct inode_operations cgroup_dir_inode_operations = {
-	.lookup = cgroup_lookup,
+	.lookup = simple_lookup,
 	.mkdir = cgroup_mkdir,
 	.rmdir = cgroup_rmdir,
 	.rename = cgroup_rename,
@@ -2631,14 +2754,6 @@ static const struct inode_operations cgroup_dir_inode_operations = {
 	.listxattr = cgroup_listxattr,
 	.removexattr = cgroup_removexattr,
 };
-
-static struct dentry *cgroup_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
-{
-	if (dentry->d_name.len > NAME_MAX)
-		return ERR_PTR(-ENAMETOOLONG);
-	d_add(dentry, NULL);
-	return NULL;
-}
 
 /*
  * Check if a file is a control file
@@ -4838,7 +4953,7 @@ static int __init cgroup_wq_init(void)
 	 * We would prefer to do this in cgroup_init() above, but that
 	 * is called before init_workqueues(): so leave this until after.
 	 */
-	cgroup_destroy_wq = alloc_workqueue("cgroup_destroy", 0, 1);
+	cgroup_destroy_wq = alloc_workqueue("cgroup_destroy", WQ_POWER_EFFICIENT, 1);
 	BUG_ON(!cgroup_destroy_wq);
 	return 0;
 }
